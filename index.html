@@ -143,7 +143,7 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
 (function () {
   'use strict';
   var HOSTED = 'https://api.sandbox.holonet.oasisomniverse.one';
-  var onStaticHost = location.hostname === 'sandbox.holonet.oasisomniverse.one' || /.vercel.app$/.test(location.hostname);   // static copies call the hosted service
+  var onStaticHost = location.hostname === 'sandbox.holonet.oasisomniverse.one' || /\.vercel\.app$/.test(location.hostname);   // static copies call the hosted service
   var base = onStaticHost ? HOSTED : location.origin;      // served by the sandbox service itself: same origin
   try { var saved = localStorage.getItem('holonet-sandbox-api'); if (saved) base = saved; } catch (e) {}
   var sid = null;
