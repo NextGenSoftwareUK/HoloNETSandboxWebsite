@@ -58,6 +58,14 @@ pre{background:var(--bg-card2);border:1px solid var(--border);border-radius:6px;
 .chip[aria-pressed=true]{background:var(--violet);border-color:var(--violet);color:#fff}
 details{margin-top:14px}summary{cursor:pointer;color:var(--heading-sub)}
 footer{border-top:1px solid var(--border);padding:24px 20px;text-align:center;color:var(--text-dim);font-size:14px}
+.spin{display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-2px;border:2px solid var(--border-v);border-top-color:var(--cyan);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation-duration:2.4s}}
+.wait{margin:12px 0;padding:10px 14px;border-left:3px solid var(--cyan);background:var(--bg-card2);font-size:16px}
+.wait.done{border-left-color:var(--green)}.wait.done .spin{display:none}
+.btn.busy{cursor:progress}
+.err .retry{margin-left:12px;padding:4px 12px;font-size:13px}
+.where{border-left:3px solid var(--gold);padding:8px 14px;margin:14px 0;background:var(--bg-card2);font-size:16px}
 @media (max-width:600px){main{padding:24px 16px 60px}.panel{padding:14px}input.key{width:100%}}
 </style>
 </head>
@@ -76,6 +84,8 @@ footer{border-top:1px solid var(--border);padding:24px 20px;text-align:center;co
   <h1>HoloNET Sandbox</h1>
   <p class="lead">Try HoloNET with nothing to install. This page talks to a real Holochain conductor through the HoloNET API: save and load your own data, post to a board that every visitor shares, and run the API, Client, ORM and HyperNET demos.</p>
   <p><span class="status" role="status" aria-live="polite"><span class="dot" id="dot"></span><span id="status-text">Connecting to the sandbox...</span></span></p>
+  <div class="wait" id="wait" role="status" aria-live="polite" hidden><span class="spin" aria-hidden="true"></span><span id="wait-text"></span> <span id="wait-secs"></span></div>
+  <p class="where"><b>Heads up:</b> the first action after 10 idle minutes takes about 30 s in Standalone mode (about 17 s with WEB4) while the service wakes and the Holochain conductor starts.</p>
   <p class="note">The sandbox is shared and public: don't put anything private in it. Your keys disappear after 30 minutes idle, and the board keeps the latest 100 messages.</p>
 
   <div class="tabs" role="tablist">
@@ -151,14 +161,61 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
   function $(id) { return document.getElementById(id); }
   function el(tag, text, cls) { var e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
 
-  async function api(method, path, body) {
-    var res = await fetch(base + path, { method: method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
-    var data = null;
-    try { data = await res.json(); } catch (e) {}
-    if (!res.ok) { var err = new Error((data && data.error) || ('The sandbox answered ' + res.status)); err.status = res.status; throw err; }
+  var ACTION_MS = 90000, STATUS_MS = 8000;      // how long to wait for an action, or for one look at the status (which is asked again every 1.5 s)
+  async function api(method, path, body, timeoutMs) {
+    var res, data = null, limit = timeoutMs || ACTION_MS, ctl = new AbortController(), timer = setTimeout(function () { ctl.abort(); }, limit);
+    try {
+      res = await fetch(base + path, { method: method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
+      try { data = await res.json(); } catch (e) { if (ctl.signal.aborted) throw e; }
+    } catch (e) {
+      var down = new Error(ctl.signal.aborted ? 'The sandbox did not answer within ' + Math.round(limit / 1000) + ' seconds.' : 'Cannot reach the sandbox (' + base + ').');
+      down.retryable = true; throw down;
+    } finally { clearTimeout(timer); }
+    if (!res.ok) { var err = new Error((data && data.error) || ('The sandbox answered ' + res.status)); err.status = res.status; err.retryable = [502, 503, 504].indexOf(res.status) >= 0; throw err; }
     return data;
   }
   function say(id, msg) { $(id).textContent = msg || ''; }
+  function wait(ms) { return new Promise(function (done) { setTimeout(done, ms); }); }
+
+  // ---- wait states ----
+  // The wait panel: what is happening while the sandbox wakes, with a spinner and the seconds so far.
+  var waitTimer = null, waitBegan = 0, waitHider = null;
+  function waitTick() { $('wait-secs').textContent = Math.round((Date.now() - waitBegan) / 1000) + ' s'; }
+  function waitOn(text) {
+    clearTimeout(waitHider);
+    if (!waitTimer) { waitBegan = Date.now(); waitTimer = setInterval(waitTick, 500); }
+    $('wait').classList.remove('done'); $('wait').hidden = false; $('wait-text').textContent = text; waitTick();
+  }
+  function waitOff(ready) {
+    if (!waitTimer) return;
+    clearInterval(waitTimer); waitTimer = null;
+    if (!ready) { $('wait').hidden = true; return; }
+    waitTick(); $('wait').classList.add('done'); $('wait-text').textContent = 'Ready';
+    waitHider = setTimeout(function () { $('wait').hidden = true; }, 4000);
+  }
+  // What a status answer means. No answer yet means the hosting service itself is still waking.
+  function stage(st) {
+    if (st && st.ready) return 'Ready';
+    if (st && st.state === 'starting') return 'Starting the Holochain conductor...';
+    return 'Waking the sandbox service...';
+  }
+  // Shows an error, with a Retry button when trying again could help (a timeout, or a server that could not be reached).
+  function fail(id, e, retry) {
+    var box = $(id); box.textContent = e.message;
+    if (retry && e.retryable) {
+      var b = el('button', 'Retry', 'btn ghost retry'); b.type = 'button';
+      b.addEventListener('click', function () { say(id, ''); retry(); }); box.appendChild(b);
+    }
+  }
+  // Shows a spinner and the given text on a button, and keeps it disabled, while the work runs.
+  function withBusy(btn, label, work) {
+    var original = btn.textContent;
+    btn.disabled = true; btn.classList.add('busy'); btn.setAttribute('aria-busy', 'true');
+    btn.replaceChildren(el('span', null, 'spin'), document.createTextNode(label));
+    return Promise.resolve().then(work).finally(function () {
+      btn.textContent = original; btn.classList.remove('busy'); btn.removeAttribute('aria-busy'); btn.disabled = false;
+    });
+  }
 
   // ---- connection and session ----
   async function startSession() {
@@ -166,23 +223,34 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
     sid = s.sessionId;
     try { sessionStorage.setItem('holonet-sandbox-session', sid); } catch (e) {}
   }
+  // Asks the status every 1.5 s until the conductor is ready. The hosting service may itself be asleep, so the first answers can be slow or missing.
   async function connect() {
-    $('api-base').value = base;
-    try {
-      var st = await api('GET', '/api/status');
-      $('dot').className = 'dot ' + (st.ready ? 'ok' : 'bad');
-      $('status-text').textContent = st.ready ? 'Connected to a Holochain conductor' : ('The sandbox is up but its conductor is not answering' + (st.message ? ': ' + st.message : ''));
-      if (st.ready) {
-        try { sid = sessionStorage.getItem('holonet-sandbox-session'); } catch (e) {}
-        if (sid) { try { await refreshStore(); } catch (e) { sid = null; } }
-        if (!sid) { await startSession(); await refreshStore(); }
-        refreshBoard();
-      }
-    } catch (e) {
+    $('api-base').value = base; say('store-err', ''); $('dot').className = 'dot'; $('status-text').textContent = 'Connecting to the sandbox...';
+    var began = Date.now(), st = null, problem = null;
+    for (; ; await wait(1500)) {
+      try { st = await api('GET', '/api/status', null, STATUS_MS); problem = null; } catch (e) { st = null; problem = e; }
+      if (st && (st.ready || st.state === 'error' || (!st.state && st.message))) break;
+      var waited = Date.now() - began;
+      if ((problem && (!problem.retryable || waited > 120000)) || waited > 300000) break;
+      waitOn(stage(st));
+    }
+    waitOff(!!(st && st.ready));
+    if (!st) {
       $('dot').className = 'dot bad';
       $('status-text').textContent = 'Cannot reach the sandbox backend (' + base + ').';
-      say('store-err', 'The hosted sandbox is not available right now. You can run it yourself: see the README in sandbox/ in the HoloNET repository, or use the Backend settings below.');
+      var again = new Error('The hosted sandbox is not available right now. Try again, or run it yourself: see the README in sandbox/ in the HoloNET repository, or use the Backend settings below.'); again.retryable = true;
+      fail('store-err', again, connect);
+      return;
     }
+    $('dot').className = 'dot ' + (st.ready ? 'ok' : 'bad');
+    $('status-text').textContent = st.ready ? 'Connected to a Holochain conductor' : ('The sandbox is up but its conductor is not answering' + (st.message ? ': ' + st.message : ''));
+    if (!st.ready) return;
+    try {
+      try { sid = sessionStorage.getItem('holonet-sandbox-session'); } catch (e) {}
+      if (sid) { try { await refreshStore(); } catch (e) { sid = null; } }
+      if (!sid) { await startSession(); await refreshStore(); }
+      refreshBoard();
+    } catch (e) { fail('store-err', e, connect); }
   }
 
   // ---- your data ----
@@ -192,15 +260,22 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
     data.items.forEach(function (it) {
       var tr = el('tr'); tr.appendChild(el('td', it.key)); tr.appendChild(el('td', it.value == null ? '(unreadable)' : it.value));
       var td = el('td'); var del = el('button', 'Delete', 'btn ghost'); del.type = 'button';
-      del.addEventListener('click', async function () { try { await api('DELETE', '/api/store/' + sid + '/' + encodeURIComponent(it.key)); await refreshStore(); } catch (e) { say('store-err', e.message); } });
+      del.addEventListener('click', function () {
+        say('store-err', '');
+        return withBusy(del, 'Deleting...', async function () {
+          try { await api('DELETE', '/api/store/' + sid + '/' + encodeURIComponent(it.key)); await refreshStore(); } catch (e) { fail('store-err', e, function () { del.click(); }); }
+        });
+      });
       td.appendChild(del); tr.appendChild(td); body.appendChild(tr);
     });
     $('store-empty').hidden = data.items.length > 0;
   }
   $('store-form').addEventListener('submit', async function (ev) {
     ev.preventDefault(); say('store-err', '');
-    try { await api('PUT', '/api/store/' + sid + '/' + encodeURIComponent($('key').value.trim()), { value: $('value').value }); $('value').value = ''; await refreshStore(); }
-    catch (e) { if (e.status === 404) { try { await startSession(); } catch (x) {} } say('store-err', e.message); }
+    await withBusy($('store-form').querySelector('[type=submit]'), 'Saving...', async function () {
+      try { await api('PUT', '/api/store/' + sid + '/' + encodeURIComponent($('key').value.trim()), { value: $('value').value }); $('value').value = ''; await refreshStore(); }
+      catch (e) { if (e.status === 404) { try { await startSession(); } catch (x) {} } fail('store-err', e, function () { $('store-form').requestSubmit(); }); }
+    });
   });
 
   // ---- board ----
@@ -209,14 +284,16 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
       var data = await api('GET', '/api/board'); var list = $('board-list'); list.replaceChildren();
       if (!data.messages.length) list.appendChild(el('p', 'No messages yet. Be the first.', 'note'));
       data.messages.forEach(function (m) { var d = el('div', null, 'msg'); d.appendChild(el('b', m.name)); d.appendChild(document.createTextNode(': ' + m.text)); list.appendChild(d); });
-    } catch (e) { say('board-err', e.message); }
+    } catch (e) { fail('board-err', e, refreshBoard); }
   }
   $('board-form').addEventListener('submit', async function (ev) {
     ev.preventDefault(); say('board-err', '');
-    try { await api('POST', '/api/board', { name: $('board-name').value, text: $('board-text').value }); $('board-text').value = ''; await refreshBoard(); }
-    catch (e) { say('board-err', e.message); }
+    await withBusy($('board-form').querySelector('[type=submit]'), 'Posting...', async function () {
+      try { await api('POST', '/api/board', { name: $('board-name').value, text: $('board-text').value }); $('board-text').value = ''; await refreshBoard(); }
+      catch (e) { fail('board-err', e, function () { $('board-form').requestSubmit(); }); }
+    });
   });
-  $('board-refresh').addEventListener('click', refreshBoard);
+  $('board-refresh').addEventListener('click', function () { return withBusy($('board-refresh'), 'Refreshing...', refreshBoard); });
 
   // ---- demos ----
   var demos = [], current = null;
@@ -232,13 +309,15 @@ await HoloNETAPI.DeleteDataAsync("greeting");</pre>
       var labels = { api: 'HoloNET API', client: 'HoloNET Client', orm: 'HoloNET ORM', hypernet: 'HoloNET HyperNET' };
       demos.forEach(function (d) { var c = el('button', labels[d.name] || d.name, 'chip'); c.type = 'button'; c.dataset.name = d.name; c.setAttribute('aria-pressed', 'false'); c.addEventListener('click', function () { chooseDemo(d.name); }); chips.appendChild(c); });
       if (demos.length) chooseDemo(demos[0].name);
-    } catch (e) { say('demo-err', e.message); }
+    } catch (e) { fail('demo-err', e, loadDemos); }
   }
-  $('demo-run').addEventListener('click', async function () {
-    if (!current) return; var btn = $('demo-run'); btn.disabled = true; say('demo-err', ''); $('demo-out').textContent = 'Running... (the first run can take a few seconds)';
-    try { var r = await api('POST', '/api/demos/' + current + '/run'); $('demo-out').textContent = r.output || '(no output)'; }
-    catch (e) { say('demo-err', e.message); $('demo-out').textContent = ''; }
-    btn.disabled = false;
+  $('demo-run').addEventListener('click', function () {
+    if (!current) return;
+    var name = current; say('demo-err', ''); $('demo-out').textContent = 'Running... (the first run can take a few seconds)';
+    return withBusy($('demo-run'), 'Running...', async function () {
+      try { var r = await api('POST', '/api/demos/' + name + '/run'); $('demo-out').textContent = r.output || '(no output)'; }
+      catch (e) { fail('demo-err', e, function () { $('demo-run').click(); }); $('demo-out').textContent = ''; }
+    });
   });
 
   // ---- tabs and settings ----
